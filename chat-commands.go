@@ -13,14 +13,24 @@ func ReceiveChatCommands(client *Client, server *Server, msg Msg) (executed bool
 			break
 		}
 
-		msg, ok := msg.Body["msg"]
-		if !ok {
-			response.Error("No 'msg' in request body")
+		var chatMsg, name string
+		err := CheckBody(msg, "msg", &chatMsg)
+		if err != nil {
+			response.Err(err)
 			break
 		}
+
+		err = CheckBody(msg, "name", &name)
+		if err != nil {
+			name = ""
+		}
+
 		msgToSend := Msg{
 			Msg: "chat newmsg",
-			Body: map[string]interface{}{"msg": msg},
+			Body: map[string]interface{}{
+				"name": name,
+				"msg": chatMsg,
+			},
 		}
 		client.Lobby.Broadcast(msgToSend)
 	default:

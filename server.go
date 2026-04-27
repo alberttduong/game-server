@@ -2,6 +2,7 @@ package gameserver
 
 import (
 	"net"
+	"net/http"
 	"log"
 	"io"
 	"encoding/json"
@@ -9,7 +10,18 @@ import (
 	"sync"
 	"container/list"
 	"github.com/gorilla/websocket"
+	"strings"
+	"database/sql"
 )
+
+// Websocket context for custom execute handlers
+type WSCtx struct {
+	W http.ResponseWriter
+	R *http.Request
+	Db *sql.DB
+}
+
+type ExecuteFunc func(*Client, *Server, Msg, WSCtx) error
 
 const (
 	PORT = ":7280"
@@ -68,7 +80,24 @@ func CheckBody[T any](msg Msg, key string, dest *T) error {
 
 func (m *Msg) Error(e string) {
 	m.StatusCode = 400
+	if m.Body == nil {
+		m.Body = map[string]interface{}{}
+	}
 	m.Body["error"] = e
+}
+
+func (m Msg) Err(e error) Msg {
+	return m.ErrS(e.Error())
+}
+
+func (m Msg) ErrS(e string) Msg {
+	m.Error(e)
+	return m
+}
+
+func (m Msg) Success() Msg {
+	m.StatusCode = 200
+	return m
 }
 
 func (m Msg) String() string {
@@ -135,20 +164,21 @@ func (c *Client) disconnect(server *Server) {
 	if c.Conn != nil {
 		c.Conn.Close()
 	}	
+	println("disconnect")
 	server.leaveLobby(c)
 }
 
-func HandleNetClient(conn net.Conn, server *Server, execute func(*Client, *Server, Msg) error) {
+func HandleNetClient(conn net.Conn, server *Server, execute ExecuteFunc) {
 	c := Client{ con: &tcpCon{conn: conn} }
-	HandleClient(&c, server, execute)
+	HandleClient(&c, server, execute, WSCtx{})
 }
 
-func HandleWSClient(conn *websocket.Conn, server *Server, execute func(*Client, *Server, Msg) error) {
+func HandleWSClient(conn *websocket.Conn, server *Server, execute ExecuteFunc, wctx WSCtx) {
 	c := Client{ con: &wsCon{conn: conn} }
-	HandleClient(&c, server, execute)
+	HandleClient(&c, server, execute, wctx)
 }
 
-func HandleClient(client *Client, server *Server, execute func(*Client, *Server, Msg) error) {
+func HandleClient(client *Client, server *Server, execute ExecuteFunc, wsctx WSCtx) {
 	defer client.disconnect(server)
 
 	log.Printf("Client joined") // todo ip?
@@ -164,25 +194,26 @@ func HandleClient(client *Client, server *Server, execute func(*Client, *Server,
 
 	server.lock.Lock()
 	server.idleClients[client] = true
+	log.Printf("%v", server.idleClients)
 	server.lock.Unlock()
 
 	for {
 		buf, err := client.con.read()
-		if err == io.EOF {
+		if err == io.EOF || err != nil && strings.Contains(err.Error(), "websocket: close 1001") {
 			log.Printf("Client disconnected")
 			break
 		}
 		if err != nil {
-			log.Printf("Error in reading client msg: %s", err)
 			break
 		}
 		var msg Msg
 		err = json.Unmarshal(buf, &msg)
 		if err != nil {
-			log.Printf("Error in unmarshaling msg: %s", err)
-			break
+			log.Printf("%s", buf)
+			log.Printf("Error in unmarshaling Msg/Body: %s", err)
+			continue
 		}
 		log.Printf("Client wrote \n%s", msg)
-		execute(client, server, msg)
+		execute(client, server, msg, wsctx)
 	}
 }

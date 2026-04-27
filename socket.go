@@ -2,7 +2,6 @@ package gameserver
 
 import (
 	"net"
-	"log"
 	"bufio"
 	"io"
 	"strings"
@@ -56,7 +55,6 @@ func (c *wsCon) read() ([]byte, error) {
 		strings.Trim(string(msg), "\""), 
 		"\\\"",
 		"\"")
-	log.Printf("%s len:%d", str, len(str))
 	return []byte(str), err
 }
 

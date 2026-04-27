@@ -9,7 +9,7 @@ import (
 )
 
 // For frontends in go
-func StartClient(server net.Conn) {
+func StartClient(server net.Conn, serverMsg chan<- Msg) {
 	defer server.Close()
 	log.Printf("Starting client")	
 
@@ -32,5 +32,6 @@ func StartClient(server net.Conn) {
 			break
 		}
 		log.Printf("Server wrote \n%s", msg)
+		serverMsg <- msg
 	}
 }

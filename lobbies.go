@@ -9,6 +9,15 @@ import (
 	"regexp"
 )
 
+func delete_lobby_msg(id int) Msg {
+	return Msg {
+		Msg: "update lobby",
+		Body: map[string]interface{}{
+			"id": id,
+			"deleted": true,
+	}}
+}
+
 type Dictionary map[string]interface{}
 
 type Lobby struct {
@@ -18,6 +27,13 @@ type Lobby struct {
 	leader *Client // Should always be non-null
 	party []*Client
 	lock sync.RWMutex
+}
+
+func (l *Lobby) GetMembers() []*Client {
+	l.lock.RLock()
+	defer l.lock.RUnlock()
+
+	return append(l.party, l.leader)
 }
 
 // Assigns "playerX" to *Client in lobby state, starting from 1 (the leader).
@@ -31,6 +47,27 @@ func (l *Lobby) AssignPlayers() {
 		l.UpdateState(fmt.Sprintf("player%d", i+2), player)
 		l.UpdatePrivateState(player, "player", i+1)
 	}
+}
+
+func (l *Lobby) GetPlayerNames() ([]string, error) {
+	n, ok := l.GetState("numPlayers")
+	if !ok {
+		return nil, LobbyErr{"Tried to get player names without numPlayers"}
+	}
+	np := n.(int)
+	names := make([]string, np)
+	for i := range np {
+		n, ok := l.GetState(fmt.Sprintf("player%d",i+1))
+		if !ok {
+			return nil, LobbyErr{"Expected player name in state"}
+		}
+		c := n.(*Client)
+		if c == nil {
+			return nil, LobbyErr{"client nil in get player names"}
+		}
+		names[i] = c.Name
+	}
+	return names, nil
 }
 
 func (l *Lobby) GetPlayer(number int) (*Client) {
@@ -123,7 +160,7 @@ func (server *Server) LogClients() {
 	server.lock.RLock()
 	defer server.lock.RUnlock()
 
-	log.Printf(server.lobbyList())
+	log.Printf("%s", server.lobbyList())
 	
 	idle := "Clients not in lobbies:\n"
 	for client := range server.idleClients {
@@ -143,17 +180,17 @@ func (lobby *Lobby) IsLeader(client *Client) bool {
 }
 
 // DOESNT lock lobby
-func (lobby *Lobby) removeMember(i int) {
+func (lobby *Lobby) _removeMember(i int) {
 	lobby.party[i] = lobby.party[len(lobby.party)-1]
 	lobby.party = lobby.party[:len(lobby.party)-1]
 }
 
-// DOESNT lock server
-func (server *Server) removeLobby(id int) error {
+// Accesses lobby without lock
+func (server *Server) _removeLobby(id int) error {
 	for e := server.lobbies.Front(); e != nil; e = e.Next() {
 		lobby := e.Value.(*Lobby)
 		if lobby.id == id {
-			if lobby.numMembers() > 0 {
+			if lobby._numMembers() > 0 {
 				// note client lock ?
 				lobby.leader.Lobby = nil	
 				for _, member := range lobby.party {
@@ -245,6 +282,7 @@ func ReceiveLobbyCommands(client *Client, server *Server, msg Msg) (executed boo
 	response := MakeResponse(msg)
 	
 	lobby := client.Lobby
+	log.Printf("Got cmd: %s", msg.Msg)
 	switch msg.Msg {
 	case "change name":
 		name, ok := msg.Body["name"]
@@ -275,21 +313,22 @@ func ReceiveLobbyCommands(client *Client, server *Server, msg Msg) (executed boo
 		client.Name = name
 
 		server.lock.Lock()
-		newId := 1
-		if server.lobbies.Len() > 0 {
-			newId = server.lobbies.Back().Value.(*Lobby).id + 1
-		}
-		server.lobbies.PushBack(&Lobby{
-			id: newId, 
-			leader: client,
-			State: make(map[string]interface{}),
-			PrivateState: map[*Client]Dictionary{},
-		})
-		client.Lobby = server.lobbies.Back().Value.(*Lobby)
-		delete(server.idleClients, client)
+			newId := 1
+			if server.lobbies.Len() > 0 {
+				newId = server.lobbies.Back().Value.(*Lobby).id + 1
+			}
+			server.lobbies.PushBack(&Lobby{
+				id: newId, 
+				leader: client,
+				State: make(map[string]interface{}),
+				PrivateState: map[*Client]Dictionary{},
+			})
+			client.Lobby = server.lobbies.Back().Value.(*Lobby)
+			delete(server.idleClients, client)
 
-		response.Body["lobbyId"] = client.Lobby.id
-		response.Body["leaderNickname"] = client.Name
+			response.Body["lobbyId"] = client.Lobby.id
+			response.Body["leaderNickname"] = client.Name
+			log.Printf("after creating lobby %d idle", len(server.idleClients))
 		server.lock.Unlock()
 
 		server.BroadcastIdle(client.Lobby.updateMsg())
@@ -308,14 +347,10 @@ func ReceiveLobbyCommands(client *Client, server *Server, msg Msg) (executed boo
 		log.Printf("Client left lobby %d, now has %d members",
 			lobby.id, numMembers)
 		if numMembers == 0 {
-			server.BroadcastIdle(Msg{
-				Msg: "update lobby",
-				Body: map[string]interface{}{
-					"id": id,
-					"deleted": true,
-				},
-			})
+			log.Printf("deleting all here: %d", len(server.idleClients))
+			server.BroadcastIdle(delete_lobby_msg(id))
 		} else {
+			SendToClient(lobby.updateMsg(), client)
 			lobby.Broadcast(lobby.updateMsg())
 			server.BroadcastIdle(lobby.updateMsg())
 		}
@@ -372,15 +407,12 @@ func ReceiveLobbyCommands(client *Client, server *Server, msg Msg) (executed boo
 		return false
 	}
 
-	log.Println("Received and responded to lobby command")
+	log.Printf("Received and responded to cmd: %s", msg.Msg)
 	SendToClient(response, client)
 	return
 }
 
-func (lobby *Lobby) Broadcast(msg Msg) {
-	lobby.lock.RLock()
-	defer lobby.lock.RUnlock()
-
+func (lobby *Lobby) _Broadcast(msg Msg) {
 	if lobby.leader != nil {
 		SendToClient(msg, lobby.leader)
 	}
@@ -389,7 +421,16 @@ func (lobby *Lobby) Broadcast(msg Msg) {
 	}
 }
 
-// Rlocks server
+
+func (lobby *Lobby) Broadcast(msg Msg) {
+	lobby.lock.RLock()
+	defer lobby.lock.RUnlock()
+
+	lobby._Broadcast(msg)
+}
+
+// Rlocks server.
+// Sends msg to Idle Clients(those not in a lobby)
 func (server *Server) BroadcastIdle(msg Msg) {
 	server.lock.RLock()
 	defer server.lock.RUnlock()
@@ -402,8 +443,9 @@ func (server *Server) BroadcastIdle(msg Msg) {
 		err := SendToClient(msg, client)
 		if err != nil {
 			delete(server.idleClients, client)
-			log.Printf("Couldn't send msg '%s' to client", msg)
+			log.Printf("Couldn't send msg '%s' to client", msg.Msg)
 		}
+		log.Printf("Broadcasted to idle client %v", msg.Msg)
 	}
 }
 
@@ -417,34 +459,49 @@ func (server *Server) leaveLobby(client *Client) error {
 	}
 
 	lobby.lock.Lock()
-	if lobby.leader == client {
-		client.Lobby = nil
-		if len(lobby.party) > 0 {
-			log.Printf("Promoting party member")
-			lobby.leader = lobby.party[0]
-			lobby.removeMember(0)
+		if lobby.leader == client {
+			client.Lobby = nil
+			if len(lobby.party) > 0 {
+				log.Printf("Promoting party member")
+				lobby.leader = lobby.party[0]
+				lobby._removeMember(0)
+			} else {
+				lobby.leader = nil
+			}
 		} else {
-			lobby.leader = nil
-		}
-	} else {
-		for i, member := range lobby.party {
-			if member == client {
-				member.Lobby = nil
-				lobby.removeMember(i)
-				break
+			for i, member := range lobby.party {
+				if member == client {
+					member.Lobby = nil
+					lobby._removeMember(i)
+					break
+				}
 			}
 		}
-	}
+		server.lock.Lock()
+			server.idleClients[client] = true
+
+			if lobby._numMembers() == 0 {
+				server._removeLobby(lobby.id)
+			} else {
+				if lobby.leader == nil {
+					log.Fatalf(">0 members but nil leader")
+				}
+				SendToClient(Msg{Msg:"promote leader"}, lobby.leader)
+				println("broadcasting msg here")
+				lobby._Broadcast(lobby.updateMsg())
+			}
+		server.lock.Unlock()
+
 	lobby.lock.Unlock()
-
-	server.lock.Lock()
-	if lobby.numMembers() == 0 {
-		server.removeLobby(lobby.id)
-	}
-	server.idleClients[client] = true
-	server.lock.Unlock()
-
 	return nil
+}
+
+func (l *Lobby) _numMembers() int {
+	sum := len(l.party)
+	if l.leader != nil {
+		return sum + 1
+	}
+	return sum
 }
 
 // Rlocks lobby
@@ -452,11 +509,15 @@ func (l *Lobby) numMembers() int {
 	l.lock.RLock()
 	defer l.lock.RUnlock()
 
-	sum := len(l.party)
-	if l.leader != nil {
-		return sum + 1
-	}
-	return sum
+	return l._numMembers()
+}
+
+// Rlocks lobby
+func (l *Lobby) NumMembers() int {
+	l.lock.RLock()
+	defer l.lock.RUnlock()
+
+	return l._numMembers()
 }
 
 // Rlocks lobby
